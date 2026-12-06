@@ -1,23 +1,33 @@
-﻿namespace BetterSovereignBlade.Scripts;
-
+﻿using BetterSovereignBlade.Scripts.Multiplayer;
+using BetterSovereignBlade.Scripts.Patch;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Modding;
 
+namespace BetterSovereignBlade.Scripts;
 
-// 必须要加的属性，用于注册Mod。字符串和初始化函数命名一致。
-[ModInitializer("Init")]
-public class ModC
+// 整个 Mod 唯一初始化入口，避免多个 [ModInitializer] 触发多次 PatchAll()。
+[ModInitializer(nameof(Init))]
+public static class ModC
 {
-    // 打patch（即修改游戏代码的功能）用
     private static Harmony? _harmony;
+    private static bool _initialized;
 
-    // 初始化函数
     public static void Init()
     {
-        // 传入参数随意，只要不和其他人撞车即可
-        _harmony = new Harmony("sts2.u1x.better.sovereign.blade");
+        if (_initialized)
+        {
+            return;
+        }
+
+        _initialized = true;
+
+        PaletteSettingsMod.LoadSettings();
+        SteamCosmeticSync.Initialize();
+
+        _harmony = new Harmony("sts2.sparkuix.better.sovereign.blade");
         _harmony.PatchAll();
-        Log.Debug("Mod initialized!");
+
+        Log.Info("[BetterSovereignBlade] Mod v0.2.0 initialized (single Harmony pass).");
     }
 }

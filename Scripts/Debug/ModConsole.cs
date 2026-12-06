@@ -1,33 +1,45 @@
-﻿namespace BetterSovereignBlade.Scripts.Debug;
-
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using Godot;
 using MegaCrit.Sts2.Core.Nodes.Debug;
 
+namespace BetterSovereignBlade.Scripts.Debug;
 
 public static class ModConsole
 {
-    private static readonly object _lock = new();
-    private static readonly Queue<string> _pending = new();
+    private const int MaxPendingMessages = 64;
+    private static readonly object LockObj = new();
+    private static readonly Queue<string> Pending = new();
 
-    public static void Print(string text)
+    public static bool VerboseLoggingEnabled { get; set; }
+
+    public static void Print(string text, bool force = false)
     {
+        if (!force && !VerboseLoggingEnabled)
+        {
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(text))
         {
             return;
         }
 
-        lock (_lock)
+        lock (LockObj)
         {
-            if (!TryGetConsole(out NDevConsole? console))
+            if (!TryGetConsole(out NDevConsole? console) || console == null)
             {
-                _pending.Enqueue(text);
+                while (Pending.Count >= MaxPendingMessages)
+                {
+                    Pending.Dequeue();
+                }
+
+                Pending.Enqueue(text);
                 return;
             }
 
-            while (_pending.Count > 0)
+            while (Pending.Count > 0)
             {
-                Send(console, _pending.Dequeue());
+                Send(console, Pending.Dequeue());
             }
 
             Send(console, text);
@@ -39,7 +51,7 @@ public static class ModConsole
         try
         {
             console = NDevConsole.Instance;
-            return GodotObject.IsInstanceValid(console);
+            return console != null && GodotObject.IsInstanceValid(console);
         }
         catch
         {

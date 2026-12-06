@@ -2,6 +2,7 @@ using System.Linq;
 using System.Reflection;
 using Godot;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Nodes.Combat;
 using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Nodes.Vfx;
@@ -10,7 +11,7 @@ namespace BetterSovereignBlade.Scripts.Patch;
 
 internal static class SovereignBladeGlowColorState
 {
-    private static readonly FieldInfo BladeGlowField = AccessTools.Field(typeof(NSovereignBladeVfx), "_bladeGlow");
+    private static readonly FieldInfo? BladeGlowField = AccessTools.Field(typeof(NSovereignBladeVfx), "_bladeGlow");
 
     internal static Color? CurrentColor;
 
@@ -20,6 +21,11 @@ internal static class SovereignBladeGlowColorState
         ApplyToActiveSwords();
     }
 
+    internal static void ClearColor()
+    {
+        CurrentColor = null;
+    }
+
     internal static void ApplyToActiveSwords()
     {
         if (CurrentColor == null)
@@ -27,34 +33,42 @@ internal static class SovereignBladeGlowColorState
             return;
         }
 
-        var room = NCombatRoom.Instance;
+        NCombatRoom? room = NCombatRoom.Instance;
         if (room?.CreatureNodes == null)
         {
             return;
         }
 
-        foreach (var creature in room.CreatureNodes)
+        foreach (NCreature creature in room.CreatureNodes)
         {
-            if (creature == null)
+            if (creature == null || !GodotObject.IsInstanceValid(creature))
             {
                 continue;
             }
 
-            foreach (var sword in creature.GetChildren().OfType<NSovereignBladeVfx>())
+            foreach (NSovereignBladeVfx sword in creature.GetChildren().OfType<NSovereignBladeVfx>())
             {
-                TryApply(sword);
+                if (LocalContext.IsMine(sword.Card))
+                {
+                    TryApply(sword);
+                }
             }
         }
     }
 
     internal static bool TryApply(NSovereignBladeVfx instance)
     {
-        if (CurrentColor == null)
+        if (CurrentColor == null || BladeGlowField == null || !GodotObject.IsInstanceValid(instance))
         {
             return false;
         }
 
-        if (BladeGlowField.GetValue(instance) is Node2D bladeGlow
+        if (!LocalContext.IsMine(instance.Card))
+        {
+            return false;
+        }
+
+        if (BladeGlowField.GetValue(instance) is CanvasItem bladeGlow
             && GodotObject.IsInstanceValid(bladeGlow))
         {
             bladeGlow.Modulate = CurrentColor.Value;
@@ -65,13 +79,11 @@ internal static class SovereignBladeGlowColorState
     }
 }
 
-[HarmonyPatch(typeof(NSovereignBladeVfx), "_Ready")]
-internal class SovereignBladeGlowColorPatch_Ready
+[HarmonyPatch(typeof(NSovereignBladeVfx), nameof(NSovereignBladeVfx._Ready))]
+internal static class SovereignBladeGlowColorPatch_Ready
 {
-
     private static void Postfix(NSovereignBladeVfx __instance)
     {
         SovereignBladeGlowColorState.TryApply(__instance);
     }
 }
-
