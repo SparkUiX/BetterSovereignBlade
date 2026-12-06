@@ -52,10 +52,16 @@ internal static class SovereignBladeDragPatch
         public readonly List<NCreature> ArmedReticleCreatures = new(8);
         public readonly List<Vector2> CachedAoeTargets = new(8);
 
+        // Resting orientation snapshot (captured once while idle before mod alters rotation)
+        public bool HasRestingRotationSnapshot;
+        public float RestingGlobalRotation;
+        public bool HasModifiedRotation;
+
         // Remote interpolation tracking
         public bool WasRemoteActive;
         public bool IsRemoteRestoringRotation;
         public Vector2 RemoteVelocity;
+        public int LastAppliedRemotePaletteEpoch = -1;
 
         // Multiplayer orbit layout snapshot (applied once per Path2D, never accumulates)
         public bool HasOrbitSnapshot;
@@ -70,6 +76,7 @@ internal static class SovereignBladeDragPatch
     private static readonly ConditionalWeakTable<NSovereignBladeVfx, BladeRuntimeState> States = new();
     private static readonly FieldInfo? SpineField = AccessTools.Field(typeof(NSovereignBladeVfx), "_spineNode");
     private static readonly FieldInfo? IsAttackingField = AccessTools.Field(typeof(NSovereignBladeVfx), "_isAttacking");
+    private static readonly FieldInfo? IsForgingField = AccessTools.Field(typeof(NSovereignBladeVfx), "_isForging");
     private static readonly FieldInfo? TargetingArrowField = AccessTools.Field(typeof(NTargetManager), "_targetingArrow");
     private static readonly PropertyInfo? HoveredNodeProperty = AccessTools.Property(typeof(NTargetManager), "HoveredNode");
 
@@ -159,14 +166,41 @@ internal static class SovereignBladeDragPatch
         state.TrailController ??= new SovereignBladeTrailController();
         EnsureMultiplayerOrbitLayout(__instance, state);
         bool isAttacking = IsAttackingField?.GetValue(__instance) is bool attacking && attacking;
+        bool isForging = IsForgingField?.GetValue(__instance) is bool forging && forging;
+
+        if (!state.HasRestingRotationSnapshot && !isAttacking && !isForging && !state.HasModifiedRotation)
+        {
+            state.RestingGlobalRotation = spine.GlobalRotation;
+            state.HasRestingRotationSnapshot = true;
+        }
 
         // Remote player blade: apply synced pose/VFX if that teammate has the mod installed
         if (!LocalContext.IsMine(__instance.Card))
         {
-            return ProcessRemoteBlade(__instance, spine, state, isAttacking, deltaSeconds);
+            return ProcessRemoteBlade(__instance, spine, state, isAttacking, isForging, deltaSeconds);
         }
 
-        return ProcessLocalBlade(__instance, spine, state, isAttacking, deltaSeconds);
+        return ProcessLocalBlade(__instance, spine, state, isAttacking, isForging, deltaSeconds);
+    }
+
+    internal static void BeginReturnToOrbit(NSovereignBladeVfx instance, Node2D? spine = null)
+    {
+        if (!GodotObject.IsInstanceValid(instance))
+        {
+            return;
+        }
+
+        spine ??= SpineField?.GetValue(instance) as Node2D;
+        if (spine != null && GodotObject.IsInstanceValid(spine))
+        {
+            SnapOrbitProgressPublic(instance, spine);
+        }
+
+        BladeRuntimeState state = GetState(instance);
+        if (!state.IsDragging)
+        {
+            state.IsRestoringRestingRotation = true;
+        }
     }
 
     private static bool ProcessRemoteBlade(
@@ -174,21 +208,33 @@ internal static class SovereignBladeDragPatch
         Node2D spine,
         BladeRuntimeState state,
         bool isAttacking,
+        bool isForging,
         float deltaSeconds)
     {
         ulong? ownerNetId = instance.Card?.Owner?.NetId;
+        int paletteEpoch = SteamCosmeticSync.RemoteSettingsEpoch;
+        if (state.LastAppliedRemotePaletteEpoch != paletteEpoch)
+        {
+            state.LastAppliedRemotePaletteEpoch = paletteEpoch;
+            PaletteSettingsMod.ApplyPaletteToVfx(instance);
+        }
+
         BladeVfxStyle style = PaletteSettingsMod.GetVfxStyleForVfx(instance);
         SovereignBladeTrailPalette palette = PaletteSettingsMod.GetRuntimeTrailPalette(instance);
 
-        if (isAttacking || !ownerNetId.HasValue || style == BladeVfxStyle.Off)
+        if (isAttacking || !ownerNetId.HasValue)
         {
             if (state.WasRemoteActive)
             {
                 state.WasRemoteActive = false;
-                state.IsRemoteRestoringRotation = false;
+                state.IsRemoteRestoringRotation = !isAttacking;
                 SnapOrbitProgressPublic(instance, spine);
             }
-            state.TrailController!.Update(instance, spine, style, palette, emitTrail: isAttacking, state.RemoteVelocity, 0f, false, null, deltaSeconds);
+            if (!isAttacking && !isForging && (state.IsRemoteRestoringRotation || NeedsRestingRotationRestore(spine, state)))
+            {
+                RestoreRemoteRestingRotation(spine, state, deltaSeconds);
+            }
+            state.TrailController!.Update(instance, spine, style, palette, emitTrail: isAttacking && style != BladeVfxStyle.Off, state.RemoteVelocity, 0f, false, null, deltaSeconds);
             return true;
         }
 
@@ -202,19 +248,20 @@ internal static class SovereignBladeDragPatch
                 SnapOrbitProgressPublic(instance, spine);
             }
 
-            if (state.IsRemoteRestoringRotation)
+            if (!isForging && (state.IsRemoteRestoringRotation || NeedsRestingRotationRestore(spine, state)))
             {
-                spine.GlobalRotation = SovereignBladeMath.SmoothAngle(spine.GlobalRotation, 0f, RestingRotationRate, deltaSeconds);
-                if (MathF.Abs(Mathf.Wrap(-spine.GlobalRotation, -Mathf.Pi, Mathf.Pi)) <= RestingRotationToleranceRad)
-                {
-                    spine.GlobalRotation = 0f;
-                    state.IsRemoteRestoringRotation = false;
-                }
+                RestoreRemoteRestingRotation(spine, state, deltaSeconds);
             }
 
             state.RemoteVelocity = state.RemoteVelocity.Lerp(Vector2.Zero, SovereignBladeMath.ExpSmoothFactor(10f, deltaSeconds));
             state.TrailController!.Update(instance, spine, style, palette, emitTrail: false, state.RemoteVelocity, 0f, false, null, deltaSeconds);
             return true;
+        }
+
+        // If live pose packets arrived before this peer's palette config, trigger a throttled palette re-request
+        if (!SteamCosmeticSync.HasRemoteSettings(ownerNetId.Value))
+        {
+            SteamCosmeticSync.RequestMissingRemotePalette(ownerNetId.Value);
         }
 
         // Velocity-assisted smooth reconstruction in NetCursorHelper center-origin space
@@ -235,9 +282,10 @@ internal static class SovereignBladeDragPatch
 
         bool isDraggingOrCoasting = (pose.Flags & (BladePoseFlags.Dragging | BladePoseFlags.Coasting)) != 0;
         bool isHoldingFast = (pose.Flags & BladePoseFlags.HoldingCard) != 0 && state.RemoteVelocity.LengthSquared() > 14000f;
-        bool emitTrail = (isDraggingOrCoasting && state.RemoteVelocity.LengthSquared() > 1200f) || isHoldingFast;
+        bool emitTrail = style != BladeVfxStyle.Off &&
+            ((isDraggingOrCoasting && state.RemoteVelocity.LengthSquared() > 1200f) || isHoldingFast);
 
-        bool isAoe = (pose.Flags & BladePoseFlags.AoeArmed) != 0;
+        bool isAoe = style != BladeVfxStyle.Off && (pose.Flags & BladePoseFlags.AoeArmed) != 0;
         IReadOnlyList<Vector2>? aoeTargets = null;
         if (isAoe && SovereignBladeMath.TryComputeEnemyFormation(state.CachedAoeTargets, out _, out _, out _))
         {
@@ -246,6 +294,7 @@ internal static class SovereignBladeDragPatch
 
         state.WasRemoteActive = true;
         state.IsRemoteRestoringRotation = false;
+        state.HasModifiedRotation = true;
         state.TrailController!.Update(instance, spine, style, palette, emitTrail, state.RemoteVelocity, pose.ChargeLevel, isAoe, aoeTargets, deltaSeconds);
         return false;
     }
@@ -255,6 +304,7 @@ internal static class SovereignBladeDragPatch
         Node2D spine,
         BladeRuntimeState state,
         bool isAttacking,
+        bool isForging,
         float deltaSeconds)
     {
         BladeVfxStyle style = PaletteSettingsMod.GetLocalVfxStyle();
@@ -265,6 +315,8 @@ internal static class SovereignBladeDragPatch
         if (isAttacking)
         {
             ClearAoeReticles(state);
+            state.IsRestoringRestingRotation = false;
+            SovereignBladeCardHoldController.OnSwordAttackStarted(instance);
             state.TrailController!.Update(instance, spine, style, palette, emitTrail: true, state.DragVelocity, 0f, false, null, deltaSeconds);
             PublishPose(instance, spine, BladePoseFlags.None, Vector2.Zero, 0f, viewportSize);
             return true;
@@ -281,11 +333,17 @@ internal static class SovereignBladeDragPatch
                     instance, spine, deltaSeconds,
                     out Vector2 holdVel, out float holdCharge, out bool holdAoe, out IReadOnlyList<Vector2>? holdTargets))
             {
+                state.HasModifiedRotation = true;
                 bool emitHoldTrail = holdVel.LengthSquared() > 14000f;
                 state.TrailController!.Update(instance, spine, style, palette, emitHoldTrail, holdVel, holdCharge, holdAoe, holdTargets, deltaSeconds);
                 BladePoseFlags flags = BladePoseFlags.Active | BladePoseFlags.HoldingCard | (holdAoe ? BladePoseFlags.AoeArmed : BladePoseFlags.None);
                 PublishPose(instance, spine, flags, holdVel, holdCharge, viewportSize);
                 return false;
+            }
+
+            if (state.HasModifiedRotation)
+            {
+                state.IsRestoringRestingRotation = true;
             }
         }
 
@@ -348,12 +406,12 @@ internal static class SovereignBladeDragPatch
             return false;
         }
 
-        if (state.IsRestoringRestingRotation)
+        if (!isForging && (state.IsRestoringRestingRotation || NeedsRestingRotationRestore(spine, state)))
         {
             RestoreRestingRotation(spine, state, deltaSeconds);
             state.TrailController!.Update(instance, spine, style, palette, emitTrail: false, Vector2.Zero, 0f, false, null, deltaSeconds);
-            PublishPose(instance, spine, BladePoseFlags.Active, Vector2.Zero, 0f, viewportSize);
-            return false;
+            PublishPose(instance, spine, BladePoseFlags.None, Vector2.Zero, 0f, viewportSize);
+            return true;
         }
 
         state.TrailController!.Update(instance, spine, style, palette, emitTrail: false, Vector2.Zero, 0f, false, null, deltaSeconds);
@@ -386,11 +444,12 @@ internal static class SovereignBladeDragPatch
         state.IsDragging = true;
         state.IsCoasting = false;
         state.IsRestoringRestingRotation = false;
+        state.HasModifiedRotation = true;
         state.IsAoeArmed = false;
         state.DragVelocity = Vector2.Zero;
         state.AngularVelocity = 0f;
         state.ReleaseTargetCancelAtSeconds = 0.0;
-        SovereignBladeCardHoldController.Reset();
+        SovereignBladeCardHoldController.Reset(restoreRestingRotation: false);
     }
 
     private static void UpdateSingleTargetDirectDrag(
@@ -676,14 +735,40 @@ internal static class SovereignBladeDragPatch
         }
     }
 
+    private static bool NeedsRestingRotationRestore(Node2D spine, BladeRuntimeState state)
+    {
+        if (!state.HasModifiedRotation)
+        {
+            return false;
+        }
+
+        float target = state.HasRestingRotationSnapshot ? state.RestingGlobalRotation : 0f;
+        return MathF.Abs(Mathf.Wrap(target - spine.GlobalRotation, -Mathf.Pi, Mathf.Pi)) > RestingRotationToleranceRad;
+    }
+
     private static void RestoreRestingRotation(Node2D spine, BladeRuntimeState state, float deltaSeconds)
     {
-        spine.GlobalRotation = SovereignBladeMath.SmoothAngle(spine.GlobalRotation, 0f, RestingRotationRate, deltaSeconds);
-        float remaining = Mathf.Wrap(0f - spine.GlobalRotation, -Mathf.Pi, Mathf.Pi);
+        float target = state.HasRestingRotationSnapshot ? state.RestingGlobalRotation : 0f;
+        spine.GlobalRotation = SovereignBladeMath.SmoothAngle(spine.GlobalRotation, target, RestingRotationRate, deltaSeconds);
+        float remaining = Mathf.Wrap(target - spine.GlobalRotation, -Mathf.Pi, Mathf.Pi);
         if (MathF.Abs(remaining) <= RestingRotationToleranceRad)
         {
-            spine.GlobalRotation = 0f;
+            spine.GlobalRotation = target;
             state.IsRestoringRestingRotation = false;
+            state.HasModifiedRotation = false;
+        }
+    }
+
+    private static void RestoreRemoteRestingRotation(Node2D spine, BladeRuntimeState state, float deltaSeconds)
+    {
+        float target = state.HasRestingRotationSnapshot ? state.RestingGlobalRotation : 0f;
+        spine.GlobalRotation = SovereignBladeMath.SmoothAngle(spine.GlobalRotation, target, RestingRotationRate, deltaSeconds);
+        float remaining = Mathf.Wrap(target - spine.GlobalRotation, -Mathf.Pi, Mathf.Pi);
+        if (MathF.Abs(remaining) <= RestingRotationToleranceRad)
+        {
+            spine.GlobalRotation = target;
+            state.IsRemoteRestoringRotation = false;
+            state.HasModifiedRotation = false;
         }
     }
 

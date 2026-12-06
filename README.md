@@ -2,134 +2,46 @@
 
 [简体中文](README.zh-CN.md) | English
 
-Better Sovereign Blade enhances the interaction, visual feedback, and customization of the Regent's Sovereign Blade, transforming it from a passive effect into a responsive and player-controlled combat element.
+Make the Regent's **Sovereign Blade** truly interactive — grab and swing it directly, customize its look, and sync it with friends in real time.
 
-This mod focuses on three core improvements:
+Purely cosmetic & interactive (`affects_gameplay: false`) — **no balance changes**, **no dependencies**, and **optional in multiplayer**.
 
-- Direct manipulation
-- Clear targeting feedback
-- Full visual customization
+## Branch Compatibility
 
-## Overview
+- **Latest version (`v0.2.0`)**: Built for the **latest Beta branch** (`public-beta`, `min_game_version: 0.114.0`).
+- **Previous package preserved**: Earlier release stays available on Steam Workshop for the current **Stable (`public`) branch**.
 
-The original Sovereign Blade has a strong concept but limited interactivity.
+## Core Features
 
-This mod expands its design by turning the blade into a controllable entity. Instead of acting as a static VFX, the blade now responds dynamically to player input and clearly communicates targeting intent.
-
-In addition, the mod introduces a flexible color customization system, allowing you to personalize the blade's appearance and effects.
-
-## Features
-
-### Drag the Blade
-
-You can directly drag the Sovereign Blade across the battlefield.
-
-- Freely reposition the blade with your mouse
-- Creates a sense of physical control
-- Makes the blade feel like an actual weapon rather than a visual effect
-
-### Floating Target Indicator
-
-When picking up the Sovereign Blade card:
-
-- The blade floats above enemies
-- Automatically aligns toward the current target
-
-This provides immediate and intuitive targeting feedback during combat.
-
-### Drag-to-Target Play
-
-When the card is playable:
-
-- Drag the blade itself instead of the card
-- Move it onto a specific enemy
-- Release to play the card
-
-This creates a more immersive and direct targeting experience compared to the default system.
-
-### Custom Blade Colors
-
-You can fully customize the visual appearance of the blade:
-
-- Choose from preset color themes
-- Manually adjust colors for individual components
-- Customize the blade model, slash effects, and energy effects
-
-This allows you to tailor the blade's visual style to your preference, from subtle variations to completely unique looks.
-
-## Why This Mod?
-
-This mod is designed to make Sovereign Blade feel:
-
-- More interactive
-- More responsive
-- More expressive
-
-By combining direct control with clear feedback and visual customization, the blade becomes an active part of gameplay rather than a passive effect.
-
-## Compatibility
-
-- Designed specifically for the Regent's Sovereign Blade
-- Does not modify other cards
-- Compatible with most gameplay mods
-
-Game updates or another mod patching the same UI or visual-effect methods may still cause compatibility issues.
-
-## Notes
-
-- Only affects interaction and visual presentation
-- Does not change balance or card mechanics
-- Current manifest version: **0.1.0**
+- **Interactive Blade Control**: Directly drag the Sovereign Blade across the battlefield with smooth physics and trails; **drag onto an enemy and release to play the card**. Holding the card hovers the blade over your target and smoothly resets to orbit when cancelled (supports AOE / `Seeking Edge` too).
+- **Real-Time Multiplayer Sync**: Mirrors teammates' blade colors, VFX styles, and live drag/targeting trajectories over both **Steam** and **LAN/ENet** (with length-framed side-channel packets compatible with mods such as `RitsuLib`), plus staggered idle orbits for multiple Regents.
+- **Optional Install**: Not everyone in the lobby needs this mod. No custom `INetMessage` is registered; unmodded friends or hosts stay 100% vanilla with no crashes or desyncs — modded players sync automatically.
+- **Visual Customization**: Includes presets, custom colors, dynamic RGB, and selectable trail styles under **Settings → General Settings** (along with a multiplayer sync toggle).
 
 ## Installation
 
-1. Download the latest release from the [Nexus Mods page](https://www.nexusmods.com/slaythespire2/mods/48?tab=description).
-2. Create `<Slay the Spire 2>/mods/BetterSovereignBlade/` if it does not exist.
-3. Place `BetterSovereignBlade.dll` and `BetterSovereignBlade.json` in that folder.
-4. Start the game and verify that the mod is enabled under **Settings → Mod Settings**.
-
-The local `mods` directory sits inside the game installation directory on Windows and Linux. To temporarily start without any mods, use the game's `-nomods` launch option.
-
-## Configuration
-
-Open the game's general settings. Better Sovereign Blade adds controls for:
-
-- overall color presets;
-- dynamic RGB and animation speed;
-- rotation and trail effects while dragging;
-- individual component colors and per-channel RGB toggles.
-
-Use the **Default (no changes)** preset to preserve the game's original colors.
+- **Steam Workshop (Recommended)**: Subscribe on the [Steam Workshop page](https://steamcommunity.com/sharedfiles/filedetails/?id=3747579880).
+- **Manual**:
+  1. Download a release from [GitHub Releases](https://github.com/SparkUiX/BetterSovereignBlade/releases) or [Nexus Mods](https://www.nexusmods.com/slaythespire2/mods/48?tab=description).
+  2. Place `BetterSovereignBlade.dll` and `BetterSovereignBlade.json` in `<Slay the Spire 2>/mods/BetterSovereignBlade/`.
+  3. Launch the game and confirm the mod is enabled.
 
 ## Building from Source
 
-Requirements:
-
-- .NET SDK 9.0 or newer;
-- a local Slay the Spire 2 installation containing `data_sts2_windows_x86_64/sts2.dll` and `0Harmony.dll`.
-
-Set the game directory, then build:
+Requires **.NET SDK 9.0+** and a local *Slay the Spire 2* installation (`sts2.dll`, `0Harmony.dll`, `Steamworks.NET.dll` under `data_sts2_windows_x86_64/`):
 
 ```powershell
-$env:STS2_DIR = 'C:\Program Files (x86)\Steam\steamapps\common\Slay the Spire 2'
-dotnet build .\BetterSovereignBlade.sln -c Release
+dotnet build .\BetterSovereignBlade.csproj -c Release -p:Sts2Dir='G:\SteamLibrary\steamapps\common\Slay the Spire 2'
 ```
-
-You can also pass the path for a single build:
-
-```powershell
-dotnet build .\BetterSovereignBlade.sln -c Release -p:Sts2Dir='D:\SteamLibrary\steamapps\common\Slay the Spire 2'
-```
-
-After a successful build, the project copies the DLL and manifest to `<Sts2Dir>/mods/BetterSovereignBlade/`.
 
 ## Links
 
+- [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3747579880)
 - [Nexus Mods](https://www.nexusmods.com/slaythespire2/mods/48?tab=description)
-- [Source code and issue tracker](https://github.com/SparkUiX/BetterSovereignBlade)
+- [Source Code & Issues](https://github.com/SparkUiX/BetterSovereignBlade)
 
 ## License
 
-Source code is available under the [MIT License](LICENSE).
+[MIT License](LICENSE). Authors: `SparkUiX && Tongs`.
 
-Slay the Spire 2 and its related names and assets belong to their respective owners. This is an unofficial community project and is not affiliated with or endorsed by Mega Crit.
+Slay the Spire 2 and its related names and assets belong to Mega Crit. This is an unofficial community mod.

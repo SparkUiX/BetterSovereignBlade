@@ -64,10 +64,13 @@ internal static class SteamCosmeticSync
     private const byte Magic1 = (byte)'B';
     private const byte Magic2 = (byte)'S';
     private const byte Magic3 = (byte)'B';
-    private const byte ProtocolVersion = 3;
-    private const int HeaderSize = 14;
+    private const byte ProtocolVersionV3 = 3;
+    private const byte ProtocolVersion = 4;
+    private const int HeaderSizeV3 = 14;
+    private const int HeaderSize = 16; // 4 magic + 1 ver + 1 kind + 8 originNetId + 2 payloadLen
     private const int PosePayloadSize = 13;
-    private const int TotalPosePacketSize = HeaderSize + PosePayloadSize; // 27 bytes
+    private const int TotalPosePacketSize = HeaderSize + PosePayloadSize; // 29 bytes
+    private const int MaxPalettePayloadBytes = 512;
 
     private const byte KindPaletteConfig = 1;
     private const byte KindBladePose = 2;
@@ -78,6 +81,7 @@ internal static class SteamCosmeticSync
     private const double SteadyPoseIntervalSeconds = 0.20;
     private const double RemotePoseStaleSeconds = 0.60;
     private const double MetadataPublishMinIntervalSeconds = 0.25;
+    private const double MissingPaletteRetryIntervalSeconds = 2.5;
 
     private struct SentPoseSnapshot
     {
@@ -94,9 +98,11 @@ internal static class SteamCosmeticSync
     private static readonly ConcurrentDictionary<(ulong OwnerNetId, int BladeIndex), RemoteBladePose> RemotePoses = new();
     private static readonly ConcurrentDictionary<int, SentPoseSnapshot> LastSentByBlade = new();
     private static readonly ConcurrentDictionary<int, bool> ActiveSentByBlade = new();
+    private static readonly ConcurrentDictionary<ulong, bool> LoggedPalettePeers = new();
+    private static readonly ConcurrentDictionary<ulong, bool> LoggedPosePeers = new();
 
     private static readonly IntPtr[] ReceiveMsgPtrs = new IntPtr[16];
-    private static readonly byte[] ReceiveBuffer = new byte[TotalPosePacketSize];
+    private static readonly byte[] ReceiveBuffer = new byte[HeaderSize + MaxPalettePayloadBytes];
     private static readonly byte[] PoseSendBuffer = new byte[TotalPosePacketSize];
 
     private static Callback<LobbyDataUpdate_t>? _lobbyDataCallback;
@@ -111,7 +117,43 @@ internal static class SteamCosmeticSync
     private static bool _hasPendingSettingsBroadcast;
     private static double _nextAllowedSettingsBroadcastSeconds;
     private static double _nextDiscoveryScanSeconds;
+    private static double _nextMissingPaletteRetrySeconds;
     private static ulong _lastPolledFrame;
+    private static int _remoteSettingsEpoch;
+
+    public static int RemoteSettingsEpoch => System.Threading.Volatile.Read(ref _remoteSettingsEpoch);
+
+    private static void BumpRemoteSettingsEpoch() => System.Threading.Interlocked.Increment(ref _remoteSettingsEpoch);
+
+    public static bool HasRemoteSettings(ulong playerNetId) =>
+        PaletteSettingsMod.IsMultiplayerSyncEnabled() && RemotePeerSettings.ContainsKey(playerNetId);
+
+    public static void RequestMissingRemotePalette(ulong peerNetId)
+    {
+        if (!PaletteSettingsMod.IsMultiplayerSyncEnabled() || RemotePeerSettings.ContainsKey(peerNetId))
+        {
+            return;
+        }
+
+        double now = NowSeconds;
+        if (now < _nextMissingPaletteRetrySeconds)
+        {
+            return;
+        }
+
+        _nextMissingPaletteRetrySeconds = now + MissingPaletteRetryIntervalSeconds;
+        INetGameService? svc = GetActiveNetService();
+        if (svc is NetClientGameService clientSvc && _hostHasDirectMod)
+        {
+            SendRequestPalettesToHost(clientSvc);
+            BroadcastPaletteConfigOverDirect(clearToVanilla: false, explicitService: clientSvc);
+        }
+        else if (svc is NetHostGameService hostSvc && DirectModdedPeers.ContainsKey(peerNetId))
+        {
+            SendPalettePacketToClient(hostSvc, peerNetId, hostSvc.NetId, PaletteSettingsMod.LocalSettings.EncodeCompact());
+            SendRequestPalettesToClient(hostSvc, peerNetId);
+        }
+    }
 
     private static double NowSeconds => Time.GetTicksMsec() / 1000.0;
 
@@ -169,6 +211,8 @@ internal static class SteamCosmeticSync
             BroadcastPaletteConfigOverDirect(clearToVanilla: true);
             RemotePeerSettings.Clear();
             RemotePoses.Clear();
+            BumpRemoteSettingsEpoch();
+            PaletteSettingsMod.ApplyPaletteToExistingVfx();
             return;
         }
 
@@ -195,12 +239,16 @@ internal static class SteamCosmeticSync
         _currentLobbyId = 0;
         _lastPublishedLobbyPayload = string.Empty;
         _hasPendingSettingsBroadcast = false;
+        _nextMissingPaletteRetrySeconds = 0.0;
         DirectModdedPeers.Clear();
         SteamModdedPeers.Clear();
         ActiveSentByBlade.Clear();
         LastSentByBlade.Clear();
+        LoggedPalettePeers.Clear();
+        LoggedPosePeers.Clear();
         RemotePeerSettings.Clear();
         RemotePoses.Clear();
+        BumpRemoteSettingsEpoch();
     }
 
     private static INetGameService? GetActiveNetService()
@@ -240,6 +288,7 @@ internal static class SteamCosmeticSync
         {
             _nextDiscoveryScanSeconds = now + 1.0;
             ScanDirectPeersIfHost();
+            TrySelfHealMissingPalettes(now);
             if (_currentLobbyId == 0)
             {
                 TryRefreshAndPublishSteamLobby(forceRefreshPeers: true);
@@ -428,7 +477,7 @@ internal static class SteamCosmeticSync
             return;
         }
 
-        // Push Host's own palette + all known remote palettes to the newly verified peer
+        // Push Host's own palette + all known remote palettes to the newly verified peer, and ask for its palette
         SendPalettePacketToClient(hostSvc, peerId, hostSvc.NetId, PaletteSettingsMod.LocalSettings.EncodeCompact());
         foreach ((ulong knownPeerId, BladePaletteSettings knownSettings) in RemotePeerSettings)
         {
@@ -437,6 +486,7 @@ internal static class SteamCosmeticSync
                 SendPalettePacketToClient(hostSvc, peerId, knownPeerId, knownSettings.EncodeCompact());
             }
         }
+        SendRequestPalettesToClient(hostSvc, peerId);
     }
 
     private static void BroadcastPaletteConfigOverDirect(bool clearToVanilla, INetGameService? explicitService = null)
@@ -457,41 +507,116 @@ internal static class SteamCosmeticSync
                 SendPalettePacketToClient(hostSvc, peerId, hostSvc.NetId, payload);
             }
         }
-        else if (svc is NetClientGameService clientSvc && _hostHasDirectMod && clientSvc.NetClient != null)
+        else if (svc is NetClientGameService clientSvc && _hostHasDirectMod)
         {
             byte[] packet = BuildPalettePacket(clientSvc.NetId, payload);
-            clientSvc.NetClient.SendMessageToHost(packet, packet.Length, NetTransferMode.Reliable, 0);
+            SafeSendToHost(clientSvc, packet, packet.Length, NetTransferMode.Reliable);
         }
     }
 
-    private static void SendPalettePacketToClient(NetHostGameService hostSvc, ulong targetPeerId, ulong originNetId, string payload)
+    private static void TrySelfHealMissingPalettes(double now)
     {
-        if (hostSvc.NetHost == null)
+        if (now < _nextMissingPaletteRetrySeconds)
         {
             return;
         }
 
+        INetGameService? svc = GetActiveNetService();
+        if (svc is NetHostGameService hostSvc)
+        {
+            foreach (ulong peerId in DirectModdedPeers.Keys)
+            {
+                if (!RemotePeerSettings.ContainsKey(peerId) && IsPeerConnectedOnHost(hostSvc, peerId))
+                {
+                    _nextMissingPaletteRetrySeconds = now + MissingPaletteRetryIntervalSeconds;
+                    SendPalettePacketToClient(hostSvc, peerId, hostSvc.NetId, PaletteSettingsMod.LocalSettings.EncodeCompact());
+                    SendRequestPalettesToClient(hostSvc, peerId);
+                    return;
+                }
+            }
+        }
+        else if (svc is NetClientGameService clientSvc && _hostHasDirectMod && RemotePeerSettings.IsEmpty)
+        {
+            _nextMissingPaletteRetrySeconds = now + MissingPaletteRetryIntervalSeconds;
+            SendRequestPalettesToHost(clientSvc);
+            BroadcastPaletteConfigOverDirect(clearToVanilla: false, explicitService: clientSvc);
+        }
+    }
+
+    private static bool IsPeerConnectedOnHost(NetHostGameService hostSvc, ulong peerId)
+    {
+        IEnumerable<ulong>? connected = hostSvc.NetHost?.ConnectedPeerIds;
+        if (connected == null) return false;
+        foreach (ulong id in connected)
+        {
+            if (id == peerId) return true;
+        }
+        return false;
+    }
+
+    private static void SafeSendToClient(NetHostGameService hostSvc, ulong targetPeerId, byte[] packet, int length, NetTransferMode mode)
+    {
+        if (hostSvc.NetHost == null || !hostSvc.IsConnected || !IsPeerConnectedOnHost(hostSvc, targetPeerId))
+        {
+            return;
+        }
+
+        try
+        {
+            hostSvc.NetHost.SendMessageToClient(targetPeerId, packet, length, mode, 0);
+        }
+        catch { }
+    }
+
+    private static void SafeSendToHost(NetClientGameService clientSvc, byte[] packet, int length, NetTransferMode mode)
+    {
+        if (clientSvc.NetClient == null || !clientSvc.IsConnected)
+        {
+            return;
+        }
+
+        try
+        {
+            clientSvc.NetClient.SendMessageToHost(packet, length, mode, 0);
+        }
+        catch { }
+    }
+
+    private static void SendPalettePacketToClient(NetHostGameService hostSvc, ulong targetPeerId, ulong originNetId, string payload)
+    {
         byte[] packet = BuildPalettePacket(originNetId, payload);
-        hostSvc.NetHost.SendMessageToClient(targetPeerId, packet, packet.Length, NetTransferMode.Reliable, 0);
+        SafeSendToClient(hostSvc, targetPeerId, packet, packet.Length, NetTransferMode.Reliable);
+    }
+
+    private static void SendRequestPalettesToClient(NetHostGameService hostSvc, ulong targetPeerId)
+    {
+        byte[] packet = new byte[HeaderSize];
+        WriteHeader(packet, KindRequestPalettes, hostSvc.NetId, 0);
+        SafeSendToClient(hostSvc, targetPeerId, packet, packet.Length, NetTransferMode.Reliable);
     }
 
     private static void SendRequestPalettesToHost(NetClientGameService clientSvc)
     {
-        if (!_hostHasDirectMod || clientSvc.NetClient == null)
+        if (!_hostHasDirectMod)
         {
             return;
         }
 
         byte[] packet = new byte[HeaderSize];
-        WriteHeader(packet, KindRequestPalettes, clientSvc.NetId);
-        clientSvc.NetClient.SendMessageToHost(packet, packet.Length, NetTransferMode.Reliable, 0);
+        WriteHeader(packet, KindRequestPalettes, clientSvc.NetId, 0);
+        SafeSendToHost(clientSvc, packet, packet.Length, NetTransferMode.Reliable);
     }
 
     private static byte[] BuildPalettePacket(ulong originNetId, string payload)
     {
         int payloadLen = string.IsNullOrEmpty(payload) ? 0 : Encoding.UTF8.GetByteCount(payload);
+        if (payloadLen > MaxPalettePayloadBytes)
+        {
+            payloadLen = 0;
+        }
+
         byte[] packet = new byte[HeaderSize + payloadLen];
-        WriteHeader(packet, KindPaletteConfig, originNetId);
+        WriteHeader(packet, KindPaletteConfig, originNetId, payloadLen);
         if (payloadLen > 0)
         {
             Encoding.UTF8.GetBytes(payload, 0, payload.Length, packet, HeaderSize);
@@ -499,7 +624,7 @@ internal static class SteamCosmeticSync
         return packet;
     }
 
-    private static void WriteHeader(Span<byte> buf, byte kind, ulong originNetId)
+    private static void WriteHeader(Span<byte> buf, byte kind, ulong originNetId, int payloadLength)
     {
         buf[0] = Magic0;
         buf[1] = Magic1;
@@ -508,6 +633,7 @@ internal static class SteamCosmeticSync
         buf[4] = ProtocolVersion;
         buf[5] = kind;
         BinaryPrimitives.WriteUInt64LittleEndian(buf[6..14], originNetId);
+        BinaryPrimitives.WriteUInt16LittleEndian(buf[14..16], (ushort)Mathf.Clamp(payloadLength, 0, ushort.MaxValue));
     }
 
     private static void SendQuantizedPose(
@@ -521,7 +647,7 @@ internal static class SteamCosmeticSync
     {
         INetGameService? activeSvc = GetActiveNetService();
         ulong localNetId = activeSvc?.NetId ?? 0;
-        WriteHeader(PoseSendBuffer, KindBladePose, localNetId);
+        WriteHeader(PoseSendBuffer, KindBladePose, localNetId, PosePayloadSize);
 
         Span<byte> payload = PoseSendBuffer.AsSpan(HeaderSize, PosePayloadSize);
         payload[0] = (byte)Mathf.Clamp(bladeIndex, 0, 255);
@@ -535,16 +661,16 @@ internal static class SteamCosmeticSync
 
         if (useDirect)
         {
-            if (activeSvc is NetHostGameService hostSvc && hostSvc.NetHost != null)
+            if (activeSvc is NetHostGameService hostSvc)
             {
                 foreach (ulong peerId in DirectModdedPeers.Keys)
                 {
-                    hostSvc.NetHost.SendMessageToClient(peerId, PoseSendBuffer, TotalPosePacketSize, NetTransferMode.Unreliable, 0);
+                    SafeSendToClient(hostSvc, peerId, PoseSendBuffer, TotalPosePacketSize, NetTransferMode.Unreliable);
                 }
             }
-            else if (activeSvc is NetClientGameService clientSvc && _hostHasDirectMod && clientSvc.NetClient != null)
+            else if (activeSvc is NetClientGameService clientSvc && _hostHasDirectMod)
             {
-                clientSvc.NetClient.SendMessageToHost(PoseSendBuffer, TotalPosePacketSize, NetTransferMode.Unreliable, 0);
+                SafeSendToHost(clientSvc, PoseSendBuffer, TotalPosePacketSize, NetTransferMode.Unreliable);
             }
         }
         else
@@ -562,24 +688,99 @@ internal static class SteamCosmeticSync
 
     private static float DequantizeFloat(short q, float maxAbs, int scale) => (q / (float)scale) * maxAbs;
 
-    private static bool IsBsbPacket(byte[]? data) =>
-        data != null &&
-        data.Length >= HeaderSize &&
-        data[0] == Magic0 &&
-        data[1] == Magic1 &&
-        data[2] == Magic2 &&
-        data[3] == Magic3 &&
-        data[4] == ProtocolVersion;
+    /// <summary>
+    /// Parses a BSB side-channel packet while cleanly ignoring any trailing bytes appended by
+    /// third-party transport hooks (such as RitsuLib's native sidecar trailer marker).
+    /// </summary>
+    private static bool TryParsePacket(
+        ReadOnlySpan<byte> data,
+        out byte kind,
+        out ulong originNetId,
+        out ReadOnlySpan<byte> payload)
+    {
+        kind = 0;
+        originNetId = 0;
+        payload = default;
+
+        if (data.Length < HeaderSizeV3 ||
+            data[0] != Magic0 ||
+            data[1] != Magic1 ||
+            data[2] != Magic2 ||
+            data[3] != Magic3)
+        {
+            return false;
+        }
+
+        byte ver = data[4];
+        kind = data[5];
+        originNetId = BinaryPrimitives.ReadUInt64LittleEndian(data[6..14]);
+
+        if (ver == ProtocolVersion)
+        {
+            if (data.Length < HeaderSize)
+            {
+                return false;
+            }
+
+            int payloadLen = BinaryPrimitives.ReadUInt16LittleEndian(data[14..16]);
+            if (data.Length < HeaderSize + payloadLen || payloadLen > MaxPalettePayloadBytes)
+            {
+                return false;
+            }
+
+            payload = data.Slice(HeaderSize, payloadLen);
+            return true;
+        }
+
+        if (ver == ProtocolVersionV3)
+        {
+            ReadOnlySpan<byte> raw = data[HeaderSizeV3..];
+            if (kind == KindBladePose)
+            {
+                if (raw.Length < PosePayloadSize) return false;
+                payload = raw[..PosePayloadSize];
+                return true;
+            }
+
+            if (kind == KindRequestPalettes)
+            {
+                payload = ReadOnlySpan<byte>.Empty;
+                return true;
+            }
+
+            if (kind == KindPaletteConfig)
+            {
+                // Compact palette format uses only [0-9A-Za-z|,#]; trim any trailing binary trailer bytes
+                int validLen = 0;
+                while (validLen < raw.Length && validLen < MaxPalettePayloadBytes && IsCompactAsciiByte(raw[validLen]))
+                {
+                    validLen++;
+                }
+                payload = raw[..validLen];
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsCompactAsciiByte(byte b) =>
+        (b >= (byte)'0' && b <= (byte)'9') ||
+        (b >= (byte)'A' && b <= (byte)'Z') ||
+        (b >= (byte)'a' && b <= (byte)'z') ||
+        b == (byte)'|' || b == (byte)',' || b == (byte)'#' || b == (byte)'-';
 
     private static bool HandleHostPacketIntercept(NetHostGameService hostSvc, ulong senderId, byte[]? packetBytes, NetTransferMode mode)
     {
-        if (!IsBsbPacket(packetBytes))
+        if (packetBytes == null || !TryParsePacket(packetBytes, out byte kind, out _, out ReadOnlySpan<byte> payload))
         {
             return true; // Normal vanilla STS2 packet
         }
 
-        byte kind = packetBytes![5];
-        DirectModdedPeers.TryAdd(senderId, true);
+        if (DirectModdedPeers.TryAdd(senderId, true))
+        {
+            Log.Info($"[BetterSovereignBlade] Verified modded peer {senderId} via side-channel packet.");
+        }
 
         if (kind == KindRequestPalettes)
         {
@@ -597,19 +798,20 @@ internal static class SteamCosmeticSync
             return false;
         }
 
-        // Enforce true senderId as originNetId before applying and relaying
-        BinaryPrimitives.WriteUInt64LittleEndian(packetBytes.AsSpan(6, 8), senderId);
-        ApplyIncomingPacketPayload(senderId, kind, packetBytes.AsSpan(HeaderSize));
+        ApplyIncomingPacketPayload(senderId, kind, payload);
 
-        // Relay strictly to other verified modded clients (unmodded clients get 0 bytes!)
-        if (hostSvc.NetHost != null)
+        // Relay a clean exact-length v4 packet strictly to other verified modded clients (never forwarding trailers!)
+        if (hostSvc.NetHost != null && DirectModdedPeers.Count > 1)
         {
+            byte[] relayPacket = new byte[HeaderSize + payload.Length];
+            WriteHeader(relayPacket, kind, senderId, payload.Length);
+            payload.CopyTo(relayPacket.AsSpan(HeaderSize));
             NetTransferMode relayMode = kind == KindBladePose ? NetTransferMode.Unreliable : NetTransferMode.Reliable;
             foreach (ulong peerId in DirectModdedPeers.Keys)
             {
                 if (peerId != senderId)
                 {
-                    hostSvc.NetHost.SendMessageToClient(peerId, packetBytes, packetBytes.Length, relayMode, 0);
+                    SafeSendToClient(hostSvc, peerId, relayPacket, relayPacket.Length, relayMode);
                 }
             }
         }
@@ -619,19 +821,36 @@ internal static class SteamCosmeticSync
 
     private static bool HandleClientPacketIntercept(NetClientGameService clientSvc, byte[]? packetBytes)
     {
-        if (!IsBsbPacket(packetBytes))
+        if (packetBytes == null || !TryParsePacket(packetBytes, out byte kind, out ulong originNetId, out ReadOnlySpan<byte> payload))
         {
             return true; // Normal vanilla STS2 packet
         }
 
-        byte kind = packetBytes![5];
-        ulong originNetId = BinaryPrimitives.ReadUInt64LittleEndian(packetBytes.AsSpan(6, 8));
+        if (!_hostHasDirectMod)
+        {
+            _hostHasDirectMod = true;
+            Log.Info("[BetterSovereignBlade] Verified modded host via side-channel packet (ENet/Steam Direct sync active).");
+            if (PaletteSettingsMod.IsMultiplayerSyncEnabled())
+            {
+                BroadcastPaletteConfigOverDirect(clearToVanilla: false, explicitService: clientSvc);
+            }
+        }
+
+        if (kind == KindRequestPalettes)
+        {
+            if (PaletteSettingsMod.IsMultiplayerSyncEnabled())
+            {
+                BroadcastPaletteConfigOverDirect(clearToVanilla: false, explicitService: clientSvc);
+            }
+            return false;
+        }
+
         if (originNetId == 0 || originNetId == clientSvc.NetId)
         {
             return false;
         }
 
-        ApplyIncomingPacketPayload(originNetId, kind, packetBytes.AsSpan(HeaderSize));
+        ApplyIncomingPacketPayload(originNetId, kind, payload);
         return false; // Swallowed cleanly before NetMessageBus
     }
 
@@ -649,6 +868,7 @@ internal static class SteamCosmeticSync
                 if (RemotePeerSettings.TryRemove(originNetId, out _))
                 {
                     RemovePosesForPeer(originNetId);
+                    BumpRemoteSettingsEpoch();
                     PaletteSettingsMod.ApplyPaletteToExistingVfx();
                 }
                 return;
@@ -658,7 +878,16 @@ internal static class SteamCosmeticSync
             if (BladePaletteSettings.TryDecodeCompact(text, out BladePaletteSettings decoded))
             {
                 RemotePeerSettings[originNetId] = decoded;
+                BumpRemoteSettingsEpoch();
+                if (LoggedPalettePeers.TryAdd(originNetId, true))
+                {
+                    Log.Info($"[BetterSovereignBlade] Synced palette from peer {originNetId} (preset={decoded.PresetId}, style={decoded.VfxStyle}, rgb={decoded.DynamicRgbEnabled}).");
+                }
                 PaletteSettingsMod.ApplyPaletteToExistingVfx();
+            }
+            else
+            {
+                Log.Warn($"[BetterSovereignBlade] Failed to decode palette packet from peer {originNetId} (len={payload.Length}).");
             }
         }
         else if (kind == KindBladePose && payload.Length >= PosePayloadSize)
@@ -683,6 +912,11 @@ internal static class SteamCosmeticSync
                 ChargeLevel = charge,
                 ReceivedAtSeconds = NowSeconds
             };
+
+            if ((flags & BladePoseFlags.Active) != 0 && LoggedPosePeers.TryAdd(originNetId, true))
+            {
+                Log.Info($"[BetterSovereignBlade] Receiving live blade pose stream from peer {originNetId}.");
+            }
         }
     }
 
@@ -798,6 +1032,7 @@ internal static class SteamCosmeticSync
         {
             SteamModdedPeers[memberId.m_SteamID] = true;
             RemotePeerSettings[memberId.m_SteamID] = decoded;
+            BumpRemoteSettingsEpoch();
             return true;
         }
 
@@ -806,6 +1041,7 @@ internal static class SteamCosmeticSync
         {
             bool removed = RemotePeerSettings.TryRemove(memberId.m_SteamID, out _);
             RemovePosesForPeer(memberId.m_SteamID);
+            if (removed) BumpRemoteSettingsEpoch();
             return removed;
         }
         return false;
@@ -916,14 +1152,18 @@ internal static class SteamCosmeticSync
             {
                 SteamNetworkingMessage_t msg = SteamNetworkingMessage_t.FromIntPtr(msgPtr);
                 ulong senderId = msg.m_identityPeer.GetSteamID64();
-                if (msg.m_cbSize != TotalPosePacketSize || senderId == 0 || !SteamModdedPeers.ContainsKey(senderId))
+                int copyLen = msg.m_cbSize;
+                if (copyLen < HeaderSizeV3 + PosePayloadSize || copyLen > ReceiveBuffer.Length || senderId == 0 || !SteamModdedPeers.ContainsKey(senderId))
                 {
                     continue;
                 }
 
-                Marshal.Copy(msg.m_pData, ReceiveBuffer, 0, TotalPosePacketSize);
-                if (!IsBsbPacket(ReceiveBuffer)) continue;
-                ApplyIncomingPacketPayload(senderId, ReceiveBuffer[5], ReceiveBuffer.AsSpan(HeaderSize));
+                Marshal.Copy(msg.m_pData, ReceiveBuffer, 0, copyLen);
+                if (!TryParsePacket(ReceiveBuffer.AsSpan(0, copyLen), out byte kind, out _, out ReadOnlySpan<byte> payload))
+                {
+                    continue;
+                }
+                ApplyIncomingPacketPayload(senderId, kind, payload);
             }
             catch { }
             finally
@@ -975,9 +1215,14 @@ internal static class SteamCosmeticSync
         private static void Postfix(ulong peerId)
         {
             DirectModdedPeers.TryRemove(peerId, out _);
+            LoggedPalettePeers.TryRemove(peerId, out _);
+            LoggedPosePeers.TryRemove(peerId, out _);
             if (!SteamModdedPeers.ContainsKey(peerId))
             {
-                RemotePeerSettings.TryRemove(peerId, out _);
+                if (RemotePeerSettings.TryRemove(peerId, out _))
+                {
+                    BumpRemoteSettingsEpoch();
+                }
                 RemovePosesForPeer(peerId);
             }
         }

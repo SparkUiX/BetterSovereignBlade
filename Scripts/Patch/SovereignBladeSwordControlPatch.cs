@@ -168,8 +168,10 @@ internal static class SovereignBladeCardHoldController
         return ReferenceEquals(_activeSword, vfx);
     }
 
-    internal static void Reset()
+    internal static void Reset(bool restoreRestingRotation = false)
     {
+        NSovereignBladeVfx? previousSword = _activeSword;
+
         _activeCard = null;
         _activeSword = null;
         _hoveredCreature = null;
@@ -181,12 +183,32 @@ internal static class SovereignBladeCardHoldController
         _unhoverGraceCooldown = 0f;
         _unhoverPending = false;
         _lastVelocity = Vector2.Zero;
+
+        if (restoreRestingRotation && previousSword != null && GodotObject.IsInstanceValid(previousSword))
+        {
+            SovereignBladeDragPatch.BeginReturnToOrbit(previousSword);
+        }
+    }
+
+    internal static void OnSwordAttackStarted(NSovereignBladeVfx vfx)
+    {
+        if (_isHoldingCard && ReferenceEquals(_activeSword, vfx))
+        {
+            Reset(restoreRestingRotation: false);
+        }
+    }
+
+    internal static void CancelImmediately()
+    {
+        if (!_isHoldingCard) return;
+        Reset(restoreRestingRotation: true);
     }
 
     internal static void OnCardHoldStarted(CardModel? card)
     {
         if (card is SovereignBlade blade && LocalContext.IsMine(blade))
         {
+            NSovereignBladeVfx? previousSword = _activeSword;
             _activeCard = blade;
             _isHoldingCard = true;
             _isSingleTargeting = false;
@@ -197,10 +219,17 @@ internal static class SovereignBladeCardHoldController
             _unhoverPending = false;
             _unhoverGraceCooldown = 0f;
             TryResolveLocalSwordForCard(blade);
+
+            if (previousSword != null &&
+                GodotObject.IsInstanceValid(previousSword) &&
+                !ReferenceEquals(previousSword, _activeSword))
+            {
+                SovereignBladeDragPatch.BeginReturnToOrbit(previousSword);
+            }
         }
         else if (_isHoldingCard && card != null)
         {
-            Reset();
+            Reset(restoreRestingRotation: true);
         }
     }
 
@@ -278,9 +307,7 @@ internal static class SovereignBladeCardHoldController
             _releaseCooldown -= delta;
             if (_releaseCooldown <= 0f)
             {
-                spine.GlobalRotation = SovereignBladeMath.SmoothAngle(spine.GlobalRotation, 0f, 20f, delta);
-                SovereignBladeDragPatch.SnapOrbitProgressPublic(vfx, spine);
-                Reset();
+                Reset(restoreRestingRotation: true);
                 return false;
             }
         }
@@ -520,6 +547,12 @@ internal static class SovereignBladeHold_OnCreatureHovered
 internal static class SovereignBladeHold_OnCreatureUnhovered
 {
     private static void Postfix(NCreature creature) => SovereignBladeCardHoldController.OnCreatureUnhovered(creature);
+}
+
+[HarmonyPatch(typeof(NTargetManager), "CancelTargeting")]
+internal static class SovereignBladeHold_CancelTargeting
+{
+    private static void Postfix() => SovereignBladeCardHoldController.CancelImmediately();
 }
 
 [HarmonyPatch(typeof(NTargetManager), "FinishTargeting")]
